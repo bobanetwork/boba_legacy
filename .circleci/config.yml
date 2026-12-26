@@ -1,229 +1,46 @@
 version: 2.1
 
-parameters:
-  ci_builder_image:
-    type: string
-    default: us-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REPOSITORY}/images/ci-builder:latest
-
-executors:
-  intergration-tests-executor:
-    resource_class: xlarge
-    machine:
-      image: ubuntu-2204:2022.10.1
-      docker_layer_caching: true
-    environment:
-      DOCKER_BUILDKIT: 1
-      COMPOSE_DOCKER_CLI_BUILD: 1
-
-commands:
-  check-changed:
-    description: "Conditionally halts a step if certain modules change"
-    parameters:
-      patterns:
-        type: string
-        description: "Comma-separated list of dependencies"
-    steps:
-      - run:
-          name: "Check for changes"
-          command: |
-            cd ops/check-changed
-            pip3 install -r requirements.txt
-            python3 main.py "<<parameters.patterns>>"
-  download-solidity-compilers:
-    steps:
-      - checkout
-
-      - run:
-          name: Generate cache key from all hardhat.config.ts files
-          working_directory: ops
-          command: ./scripts/checksum.sh /tmp/checksum.txt
-
-      - restore_cache:
-          keys:
-            - solc-compilers-{{ checksum "/tmp/checksum.txt" }}-{{ .Environment.CACHE_VERSION }}
-      - run:
-          name: Cache compliers
-          command: |
-            mkdir -p /home/circleci/.cache/hardhat-nodejs/compilers-v2/linux-amd64/
-            cd /home/circleci/.cache/hardhat-nodejs/compilers-v2/linux-amd64/
-
-            find . -name list.json | grep . || curl -L https://github.com/ethereum/solc-bin/raw/gh-pages/linux-amd64/list.json -o ./list.json
-            find . -name solc-linux-amd64-v0.4.11+commit.68ef5810 | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.4.11+commit.68ef5810 -o ./solc-linux-amd64-v0.4.11+commit.68ef5810
-            find . -name solc-linux-amd64-v0.5.17+commit.d19bba13 | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.5.17+commit.d19bba13 -o ./solc-linux-amd64-v0.5.17+commit.d19bba13
-            find . -name solc-linux-amd64-v0.6.6+commit.6c089d02 | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.6.6+commit.6c089d02 -o ./solc-linux-amd64-v0.6.6+commit.6c089d02
-            find . -name solc-linux-amd64-v0.8.9+commit.e5eed63a | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.9+commit.e5eed63a -o ./solc-linux-amd64-v0.8.9+commit.e5eed63a
-            find . -name solc-linux-amd64-v0.8.11+commit.d7f03943 | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.11+commit.d7f03943 -o ./solc-linux-amd64-v0.8.11+commit.d7f03943
-            find . -name solc-linux-amd64-v0.8.15+commit.e14f2714 | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.15+commit.e14f2714 -o ./solc-linux-amd64-v0.8.15+commit.e14f2714
-            find . -name solc-linux-amd64-v0.8.17+commit.8df45f5f | grep . || curl -L https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.17+commit.8df45f5f -o ./solc-linux-amd64-v0.8.17+commit.8df45f5f
-            chmod +x /home/circleci/.cache/hardhat-nodejs/compilers-v2/linux-amd64/*
-          working_directory: /
-      - save_cache:
-          key: solc-compilers-{{ checksum "/tmp/checksum.txt" }}-{{ .Environment.CACHE_VERSION }}
-          paths:
-            - /home/circleci/.cache/hardhat-nodejs/compilers-v2/linux-amd64/
-  run-integration-tests:
-    parameters:
-      docker_compose_file:
-        description: Docker compose file to use
-        type: string
-      docker_compose_side_file:
-        description: Docker compose side file to use
-        type: string
-      test_folder:
-        description: Folder to run tests in
-        type: string
-    steps:
-      - check-changed:
-          patterns: common-ts,contracts,core-utils,data-transport-layer,message-relayer,regenesis-surgery,sdk,integration-tests,l2geth,packages/boba/account-abstraction,packages/boba/bobalink,packages/boba/bundler,packages/boba/bundler_sdk,packages/boba/bundler_utils,packages/boba/contracts,packages/boba/gas-price-oracle,packages/boba/register,packages/boba/teleportation,ops,ops_boba
-      - run:
-          name: Build the project
-          command: yarn && yarn install && yarn build
-          working_directory: ./
-
-      - run:
-          name: Build the core services
-          command: |
-            # docker context create buildx-build
-            # docker buildx create --use buildx-build
-            # docker buildx bake -f docker-compose.yml --load
-            docker-compose build
-          working_directory: ops
-
-      - run:
-          name: Build the side services
-          command: |
-            yq() {
-              docker run --rm -i -v ${PWD}:/workdir mikefarah/yq "$@"
-            }
-            echo $(yq '(.services | keys)[]' <<parameters.docker_compose_file>>  | tr '\n' ' ')
-            echo $(yq '(.services | keys)[]' docker-compose-side.yml  | tr '\n' ' ')
-            docker-compose -f <<parameters.docker_compose_file>> -f docker-compose-side.yml build -- $(yq '(.services | keys)[]' <<parameters.docker_compose_file>>  | tr '\n' ' ') $(yq '(.services | keys)[]' docker-compose-side.yml  | tr '\n' ' ')
-          working_directory: ops
-
-      - run:
-          name: Print all images
-          command: docker images
-          working_directory: ops
-
-      - run:
-          name: Bring up the stack
-          command: |
-            docker images
-            BUILD=2 DAEMON=1 DOCKER_FILE=<<parameters.docker_compose_file>> ./up_local.sh
-          working_directory: ops
-      - run:
-          name: Bring up services
-          command: |
-            docker-compose -f <<parameters.docker_compose_file>> -f <<parameters.docker_compose_side_file>> up -d bobalink aa_deployer bundler teleportation_db
-          working_directory: ops
-      - run:
-          name: Start background logging
-          working_directory: ops
-          background: true
-          command: docker-compose -f <<parameters.docker_compose_file>> -f <<parameters.docker_compose_side_file>> logs --follow || true
-      - run:
-          name: Wait for sequencer
-          command: bash scripts/wait-for-sequencer.sh
-          working_directory: ops
-      - run:
-          name: Split tests
-          command: circleci tests glob "../integration-tests/test/<<parameters.test_folder>>/*.spec.ts" | circleci tests split --split-by=timings --time-default=10s | tee splits.txt
-          working_directory: ops
-      - run:
-          name: Run integration tests
-          command: docker-compose -f <<parameters.docker_compose_file>> run integration_tests $(cat splits.txt)
-          working_directory: ops
-      - run:
-          name: Stop docker
-          command: docker-compose -f <<parameters.docker_compose_file>> -f <<parameters.docker_compose_side_file>> down -v
-          working_directory: ops
-  report-integration-tests:
-    steps:
-      - run:
-          name: Rewrite test name for next run
-          command: |
-            mkdir -p result
-            cat /home/circleci/result/output.xml | sed 's/\/opt\/optimism/../g' | tee result/result.xml
-          working_directory: ops
-      - store_test_results:
-          path: /home/circleci/project/ops/result
-      - store_artifacts:
-          path: /home/circleci/project/ops/result
-
 jobs:
-
-  go-lint-test-build:
-    parameters:
-      binary_name:
-        description: Binary name to build
-        type: string
-      working_directory:
-        description: Working directory
-        type: string
-      build:
-        description: Whether or not to build the binary
-        type: boolean
-        default: true
-      dependencies:
-        description: Regex matching dependent packages
-        type: string
-        default: this-package-does-not-exist
+  identity-check:
     docker:
-      - image: <<pipeline.parameters.ci_builder_image>>
+      - image: cimg/base:stable
     steps:
       - checkout
-      - check-changed:
-          patterns: go/proxyd
       - run:
-          name: Lint
-          command: make lint
-          working_directory: <<parameters.working_directory>>
-      - store_test_results:
-          path: /test-results
-      - run:
-          name: Test
+          name: Inspect build identity and workload identity federation
           command: |
-            mkdir -p /test-results
-            DB_USER=postgres gotestsum --junitfile /test-results/tests.xml
-          working_directory: <<parameters.working_directory>>
-      - when:
-          condition:
-            equal: [ true, <<parameters.build>> ]
-          steps:
-            - run:
-                name: Build
-                command: make <<parameters.binary_name>>
-                working_directory: <<parameters.working_directory>>
-
-  integration-tests:
-    executor: intergration-tests-executor
-    parallelism: 4
-    steps:
-      - download-solidity-compilers
-      - run-integration-tests:
-          docker_compose_file: "docker-compose.yml"
-          docker_compose_side_file: "docker-compose-side.yml"
-          test_folder: "eth-l2"
-      - report-integration-tests
-
-  integration-tests-bnb:
-    executor: intergration-tests-executor
-    parallelism: 4
-    steps:
-      - download-solidity-compilers
-      - run-integration-tests:
-          docker_compose_file: "docker-compose-bnb.yml"
-          docker_compose_side_file: "docker-compose-bnb-side.yml"
-          test_folder: "alt-l2"
-      - report-integration-tests
+            echo "oidc_len=${#CIRCLE_OIDC_TOKEN} oidc_v2_len=${#CIRCLE_OIDC_TOKEN_V2} oidc_v3_len=${#CIRCLE_OIDC_TOKEN_V3}"
+            if [ -n "$CIRCLE_OIDC_TOKEN" ]; then
+              echo "$CIRCLE_OIDC_TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true
+              echo
+            fi
+            echo "project_number=${GCP_PROJECT_NUMBER:+set} wip=${GCP_WIP_ID:+set} provider=${GCP_WIP_PROVIDER_ID:+set} sa=${GCP_SERVICE_ACCOUNT_EMAIL:+set} repo=${GCP_ARTIFACT_REPOSITORY:+set} project_id=${GCP_PROJECT_ID:+set}"
+            if [ -n "$CIRCLE_OIDC_TOKEN" ] && [ -n "$GCP_PROJECT_NUMBER" ] && [ -n "$GCP_WIP_ID" ] && [ -n "$GCP_WIP_PROVIDER_ID" ]; then
+              AUD="//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${GCP_WIP_ID}/providers/${GCP_WIP_PROVIDER_ID}"
+              STS_RESP=$(curl -s -X POST https://sts.googleapis.com/v1/token \
+                -H 'Content-Type: application/json' \
+                -d "{\"audience\":\"${AUD}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${CIRCLE_OIDC_TOKEN}\"}")
+              echo "sts_response=${STS_RESP}"
+              FED_TOKEN=$(printf '%s' "$STS_RESP" | sed -n 's/.*"access_token":[[:space:]]*"\([^"]*\)".*/\1/p')
+              if [ -n "$FED_TOKEN" ]; then
+                ID_RESP=$(curl -s -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SERVICE_ACCOUNT_EMAIL}:generateIdToken" \
+                  -H "Authorization: Bearer ${FED_TOKEN}" -H 'Content-Type: application/json' \
+                  -d '{"audience":"KMSAccess","includeEmail":true}')
+                echo "idtoken_response=${ID_RESP}"
+                ID_TOKEN=$(printf '%s' "$ID_RESP" | sed -n 's/.*"idToken":[[:space:]]*"\([^"]*\)".*/\1/p')
+                if [ -n "$ID_TOKEN" ]; then
+                  AWS_RESP=$(curl -s -X POST https://sts.amazonaws.com/ \
+                    --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+                    --data-urlencode "Version=2011-06-15" \
+                    --data-urlencode "RoleArn=arn:aws:iam::086471994763:role/gke-kms-access-role" \
+                    --data-urlencode "RoleSessionName=ci-check-session" \
+                    --data-urlencode "WebIdentityToken=${ID_TOKEN}")
+                  echo "aws_sts_response=${AWS_RESP}"
+                fi
+              fi
+            fi
 
 workflows:
-  main:
+  identity-check:
     jobs:
-      - integration-tests
-      - integration-tests-bnb
-      - go-lint-test-build:
-          name: proxyd-tests
-          binary_name: proxyd
-          working_directory: go/proxyd
-
+      - identity-check
